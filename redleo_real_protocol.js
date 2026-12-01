@@ -1258,6 +1258,22 @@ function parseHandshake(a){
   }
   return info;
 }
+// ATE ECU Pro 8.0.3.5 and 11.1.7.2 original proRxOnLine IL:
+// byte 33 is the MAP selector (zero-based). V8 does not need byte 34 ECU_ID.
+// Never promote a short/invalid/unknown frame to an authorized MAP.
+function applyOriginalAteHandshake(info,p){
+  const a=info.raw;
+  if(p.family==='v8'){
+    info.short=a.length<36;
+    info.activeMap=!info.short&&a[33]<=3?a[33]+1:null;
+    info.ecuId=1;
+  }else if(p.family==='v11'&&!info.short){
+    info.zeroIgn=((a[30]+1)&31);
+    info.zeroInj=((a[31]+1)&127);
+    info.v11TwoInjectors=!!((a[31]+1)&128);
+  }
+  return info;
+}
 function classNameFromCode(n){return ['HONDA','YAMAHA','SUZUKI','BENELLI','PIAGGIO'][n]||'OTHER'}
 // BLE MAP selection: remember an explicit user choice only to report the
 // checksum-valid 0x69/A1 acknowledgement. A different PC/phone has different
@@ -1350,10 +1366,11 @@ let blinkFirstMapTx=null,blinkLastMapTx=null;
 let blinkMap5aFirst=null,blinkMap5aError=null;
 function blinkHasVerifiedMapForLive(){
   if(!handshakeInfo)return false;
-  // V8 does not encode its MAP in byte33; keep its original transport path.
-  if(typeof ecuProfile!=='undefined'&&ecuProfile&&ecuProfile.family==='v8')return true;
+  // ATE V8 original proRxOnLine reads byte33 too. Require a fresh MAP
+  // before the first 0x69 on every supported family, including V8.
   const raw=handshakeInfo.raw,bank=Number(handshakeInfo.activeMap);
-  return blinkVerifiedMapEpoch===transportEpoch&&raw&&raw.length>=37&&
+  const minLen=handshakeInfo.profile?.family==='v8'?36:37;
+  return blinkVerifiedMapEpoch===transportEpoch&&raw&&raw.length>=minLen&&
     Number.isInteger(bank)&&bank>=1&&bank<=4&&raw[33]===bank-1 &&
     Number.isInteger(blinkWireMapBank)&&blinkWireMapBank>=1&&blinkWireMapBank<=4;
 }
@@ -1377,7 +1394,7 @@ function syncHandshakeInfo(info){
     // Cached calls to syncHandshakeInfo() must never re-select a bank.
     if(freshHandshake&&!info.short){
       const ecuMapNo=Number(info.activeMap);
-      const rawMap=info.raw&&info.raw.length>=37?Number(info.raw[33]):NaN;
+      const rawMap=info.raw&&info.raw.length>=(p.family==='v8'?36:37)?Number(info.raw[33]):NaN;
       const noThreeRunConflict=!state.threeRun?.active||Number(state.threeRun.mapNo)===ecuMapNo;
       if(Number.isInteger(ecuMapNo)&&ecuMapNo>=1&&ecuMapNo<=4&&
          rawMap===ecuMapNo-1&&noThreeRunConflict){
@@ -1394,7 +1411,7 @@ function syncHandshakeInfo(info){
         try{window.render?.();window.updateLive?.();}catch(e){log('MAP UI sync:',String(e));}
         log('Fresh ECU 0x5A reports running MAP No.'+state.activeMap+
             ' · ignored browser and ESP32-local bank on reconnect');
-      }else if(p.family!=='v8'){
+      }else{
         log('0x5A did not verify ECU MAP (or 3-run lock conflicts): LIVE 0x69 blocked');
       }
     }
@@ -1581,8 +1598,9 @@ async function handshakeReal(){
       const rx=await rawExchange(req5(0x5A,0x5A),6000);
     const info=parseHandshake(rx);
     info.profile=profileFromHandshake(info);
+    applyOriginalAteHandshake(info,info.profile);
     if(blinkMap5aReadOnly && blinkMap5aFirst===null){
-      const raw33=info.raw?.length>=37?Number(info.raw[33]):null;
+      const raw33=info.raw?.length>=(info.profile.family==='v8'?36:37)?Number(info.raw[33]):null;
       blinkMap5aFirst={
         rawLength:info.raw?.length||0,rawByte33:raw33,
         mapFromByte33:raw33!==null&&raw33>=0&&raw33<=3?raw33+1:null,
@@ -1591,11 +1609,6 @@ async function handshakeReal(){
         handshakeEpoch:transportEpoch
       };
       log('MAP READONLY initial ECU 0x5A:',JSON.stringify(blinkMap5aFirst));
-    }
-    if(info.profile.family==='v8'){
-      // REDLEO V8 byte33 is serial/config related, not the V9 active-map byte.
-      info.activeMap=1;
-      info.ecuId=1;
     }
     syncHandshakeInfo(info);
     syncCapabilityFlags(info);
@@ -1632,9 +1645,7 @@ async function liveOnce(){
     // It must NEVER derive from the mutable UI/localStorage/ESP32 telemetry
     // after 0x5A verified a different physical bank. The only legal
     // authorities are the fresh ECU handshake or an explicit user MAP tap.
-    const mapNo=ecuProfile&&ecuProfile.family==='v8'
-      ? normalizeBankForProfile((typeof state!=='undefined'&&state.activeMap)||1)
-      : blinkWireMapBank;
+    const mapNo=blinkWireMapBank;
     if(!Number.isInteger(mapNo)||mapNo<1||mapNo>4)return;
     if(typeof state!=='undefined'&&state.activeMap!==mapNo &&
        !state.threeRun?.active){
@@ -5809,10 +5820,11 @@ async function refreshV11PasswordHandshake(){
   const info=parseHandshake(rx);
   const p=profileFromHandshake(info);
   if(!p||p.family!=='v11')throw new Error('Handshake verify sau PIN không còn nhận diện ATE V11.');
+  applyOriginalAteHandshake(info,p);
   if(!Array.isArray(info.password)||info.password.length!==4)throw new Error('ATE V11 handshake không trả đủ 4 byte PIN.');
   // Refresh the authoritative ECU identity/PIN cache without resetting maps.
   if(handshakeInfo){
-    for(const k of ['raw','short','activeMap','ecuId','ident','firmware','date','classify','ecuMode','features','sumSignal','zeroIgn','zeroInj','password'])handshakeInfo[k]=info[k];
+    for(const k of ['raw','short','activeMap','ecuId','ident','firmware','date','classify','ecuMode','features','sumSignal','zeroIgn','zeroInj','v11TwoInjectors','password'])handshakeInfo[k]=info[k];
     handshakeInfo.profile=p;
   }else{
     handshakeInfo=info;handshakeInfo.profile=p;
@@ -6223,9 +6235,10 @@ window.BlinkRealProtocol={switchS3AutoMapVerified,get s3AutoMapBusy(){return bli
   pendingCount:pending.size,liveRunning,transportEpoch,
   mapReadOnly:blinkMap5aReadOnly,
   firstEcu0x5a:blinkMap5aFirst,firstEcu0x5aError:blinkMap5aError,
-  ecu5aRaw33:handshakeInfo&&handshakeInfo.raw&&handshakeInfo.raw.length>=37
+  ecu5aRaw33:handshakeInfo&&handshakeInfo.raw&&handshakeInfo.raw.length>=(handshakeInfo.profile?.family==='v8'?36:37)
     ?handshakeInfo.raw[33]:null,
   ecu5aMap:handshakeInfo?handshakeInfo.activeMap:null,
+  v11TwoInjectors:handshakeInfo?.v11TwoInjectors??null,
   ecuProfile:ecuProfile?.key||'UNKNOWN',
   bridgeFw:window.blinkBridgeFirmwareStatus||'unknown',
   wireMap:blinkWireMapBank||null,wireSource:blinkWireMapSource,
